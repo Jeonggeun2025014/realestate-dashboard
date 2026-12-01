@@ -138,6 +138,7 @@
     · 변화율은 <b>최근 3개월 vs 직전 3개월</b>, <b>최근 3개월 vs 1년 전 같은 3개월</b>을 비교합니다. 월별 숫자보다 덜 흔들립니다.<br>
     · <b>평형</b>은 전용면적 기준입니다: 소형 40㎡ 이하, 59㎡형 40~60㎡(24평형 안팎), 84㎡형 60~85㎡(33평형 안팎), 대형 85㎡ 초과. 넓이가 다른 집을 섞으면 가격 흐름이 흐려지므로 같은 평형끼리 비교하는 것을 권합니다.<br>
     · <b>상승 속도·가속도</b>: 잡음을 줄이려고 3개월 이동평균을 먼저 구한 뒤, 그 전월 대비 변화율(속도)과 속도의 변화(가속도, 다시 3개월 평균)를 계산합니다. 둘의 부호로 국면(상승 가속·상승 둔화·하락 가속·하락 둔화)을 표시하며, 3개월 거래가 30건 미만이면 판단을 보류합니다. 국면은 흐름을 읽는 참고 지표일 뿐 앞날을 예측하지 않습니다.<br>
+    · <b>서울 전체·구 전체의 변화율과 속도·가속도</b>는 <b>지수 방식</b>입니다. 거래를 한데 모아 중위값을 내면, 비싼 지역 거래가 많은 달은 오른 것처럼, 싼 지역 거래가 많은 달은 내린 것처럼 보이는 착시가 생깁니다. 그래서 구(또는 동)마다 변화율을 먼저 구하고 거래 건수로 가중 평균합니다. 가격 수준(첫 번째 카드·추이 그래프)은 전체 거래의 중위값 그대로입니다.<br>
     · 동은 법정동 기준이며, 문래동1가~6가처럼 나뉜 동은 하나로 합쳤습니다.<br><br>
     <b>주의</b><br>
     · 실거래는 <b>계약 후 30일 안에</b> 신고되므로, 최근 1~2개월은 거래가 아직 덜 잡혀 있습니다(그래프에서 옅게 표시). 시간이 지나며 숫자가 바뀝니다.<br>
@@ -283,19 +284,66 @@ const mainField = () => state.deal === "wolse" ? "rent" : "ppy";
 const priceField = () => state.deal === "trade" ? "price" : "deposit";
 
 // 최근 3개월 / 직전 3개월 / 1년 전 같은 3개월 요약
-function summarize(series) {
+// node 를 넘기면(서울 전체·구 전체) 변화율을 '지수 방식'으로 계산한다
+function summarize(series, node) {
   const done = series.filter(r => r.month < INDEX.incomplete_from);   // 신고가 끝난 달만
   const last3 = done.slice(-3), prev3 = done.slice(-6, -3), yago3 = done.slice(-15, -12);
   const f = mainField();
   const cur = pooled(last3, f);
+  const ci = node && node.children ? chainIndex(node, series) : null;
+  const idxPct = back => {               // 지수의 back개월 전 대비 변화율(%)
+    if (!ci) return null;
+    const L = ci.index.length - 1, a = ci.index[L], b = ci.index[L - back];
+    return (a != null && b != null && L - back >= 0) ? (a / b - 1) * 100 : null;
+  };
   return {
-    cur, prevPct: pctNum(cur, pooled(prev3, f)), yoyPct: pctNum(cur, pooled(yago3, f)),
+    cur, method: ci ? "index" : "direct",
+    prevPct: ci ? idxPct(3) : pctNum(cur, pooled(prev3, f)),
+    yoyPct: ci ? idxPct(12) : pctNum(cur, pooled(yago3, f)),
     n3: last3.reduce((a, r) => a + (r.n || 0), 0),
     nPrev: prev3.reduce((a, r) => a + (r.n || 0), 0),
     price: pooled(last3, priceField()),
     range: last3.length ? `${last3[0].month} ~ ${last3[last3.length - 1].month}` : "",
-    dyn: dynamics(series),               // 속도·가속도·국면
+    dyn: dynamics(series, ci),           // 속도·가속도·국면
   };
+}
+
+/* ───────── 지수 방식 (서울 전체·구 전체) ─────────
+   서울 전체 거래를 한데 모아 중위값을 내면, 어느 구에서 거래가 많았느냐(거래 구성)에 따라
+   값이 출렁인다. 예: 이번 달 강남 거래가 줄고 외곽 거래가 늘면, 집값이 그대로여도 '하락'처럼 보인다.
+   그래서 각 하위 지역(구 또는 동)의 3개월 이동평균 변화율을 먼저 구하고,
+   그 변화율을 거래 건수로 가중 평균해 '서울 전체 변화율'로 삼는다. 이를 이어 붙이면 지수가 된다. */
+const MIN_CHILD_N = 3;                   // 3개월 거래가 이보다 적은 하위 지역은 그 달 계산에서 뺀다
+function chainIndex(node, series) {
+  const f = mainField();
+  const months = series.filter(r => r.month < INDEX.incomplete_from).map(r => r.month);
+  const num = new Array(months.length).fill(0), den = new Array(months.length).fill(0);
+  const pos = Object.fromEntries(months.map((m, i) => [m, i]));
+  Object.keys(node.children).forEach(k => {
+    const ser = monthSeries((node.children[k][state.type] || {})[state.deal])
+      .filter(r => r.month < INDEX.incomplete_from);
+    // 하위 지역의 3개월 이동평균과 그 3개월 거래 건수
+    const ma = ser.map((_, i) => i < 2 ? null : pooled(ser.slice(i - 2, i + 1), f));
+    const w = ser.map((_, i) => i < 2 ? 0 : ser.slice(i - 2, i + 1).reduce((a, r) => a + (r.n || 0), 0));
+    for (let i = 3; i < ser.length; i++) {
+      const j = pos[ser[i].month];
+      if (j == null || !ma[i] || !ma[i - 1] || w[i] < MIN_CHILD_N || w[i - 1] < MIN_CHILD_N) continue;
+      const wt = (w[i] + w[i - 1]) / 2;  // 두 달 거래량의 평균을 가중치로
+      num[j] += wt * (ma[i] / ma[i - 1] - 1);
+      den[j] += wt;
+    }
+  });
+  const rate = num.map((v, j) => den[j] ? v / den[j] : null);   // 월 변화율 (소수)
+  // 지수: 처음 계산되는 달 직전을 100으로 두고 이어 붙인다
+  const index = [];
+  let cur = null;
+  rate.forEach((r, j) => {
+    if (r == null) { index.push(cur); return; }
+    if (cur == null) { cur = 100; if (j > 0) index[j - 1] = 100; }
+    cur = cur * (1 + r);
+    index.push(cur);
+  });
+  return { months, rate, index };
 }
 function fmtMain(v) { return state.deal === "wolse" ? (v == null ? "-" : Math.round(v) + "만원") : won(v); }
 const mainLabel = () => state.deal === "wolse" ? "월세 (중위)" : "3.3㎡당 " + (state.deal === "trade" ? "가격" : "보증금");
@@ -357,13 +405,14 @@ function sizeBand(a) {
 const bandText = () => state.band === "all" ? "" : ` ${BANDS[state.band].label}`;
 
 /* ───────── 화면: 카드 ───────── */
-function drawCards(series) {
-  const s = summarize(series);
+function drawCards(node, series) {
+  const s = summarize(series, node);
+  const how = s.method === "index" ? `${node.childLabel.replace("별", "")}별 변화율 가중 평균` : "";
   const priceLabel = state.deal === "trade" ? "거래가 (중위)" : "보증금 (중위)";
   document.getElementById("cards").innerHTML = `
     <div class="card"><div class="t">${mainLabel()}</div><div class="v">${fmtMain(s.cur)}</div><div class="s">최근 3개월 · ${s.range}</div></div>
-    <div class="card"><div class="t">직전 3개월 대비</div><div class="v">${pct(s.prevPct)}</div><div class="s">${mainLabel().split(" ")[0]} 기준</div></div>
-    <div class="card"><div class="t">1년 전 대비</div><div class="v">${pct(s.yoyPct)}</div><div class="s">같은 3개월 비교</div></div>
+    <div class="card"><div class="t">직전 3개월 대비</div><div class="v">${pct(s.prevPct)}</div><div class="s">${how || mainLabel().split(" ")[0] + " 기준"}</div></div>
+    <div class="card"><div class="t">1년 전 대비</div><div class="v">${pct(s.yoyPct)}</div><div class="s">${how || "같은 3개월 비교"}</div></div>
     <div class="card"><div class="t">거래 건수 (3개월)</div><div class="v">${s.n3.toLocaleString()}건</div><div class="s">직전 3개월 ${s.nPrev.toLocaleString()}건 · ${priceLabel} ${won(s.price)}</div></div>
     <div class="card phase"><div class="t">지금 국면</div><div class="v">${phaseText(s.dyn)}</div><div class="s">${s.dyn.ok ? `속도 ${fmtSigned(s.dyn.v1, "%")} · 가속도 ${fmtSigned(s.dyn.v2, "%p")}` : (s.dyn.reason || "")}</div></div>`;
 }
@@ -371,13 +420,19 @@ function drawCards(series) {
 /* ───────── 속도(1차 변화)·가속도(2차 변화) 계산 ───────── */
 // 월별 중위값은 잡음이 크므로 먼저 3개월 이동평균으로 거른 뒤 변화율을 구한다.
 // 신고가 끝나지 않은 최근 달은 빼야 '가짜 급락'이 생기지 않는다.
-function dynamics(series) {
+function dynamics(series, ci) {
   const f = mainField();
   const done = series.filter(r => r.month < INDEX.incomplete_from);
-  // 0차: 3개월 이동평균 (3개월이 다 찬 달부터)
-  const ma = done.map((_, i) => i < 2 ? null : pooled(done.slice(i - 2, i + 1), f));
-  // 1차: 이동평균의 전월 대비 변화율(%) = 상승 속도
-  const v1 = ma.map((v, i) => (i > 0 && v != null && ma[i - 1]) ? (v / ma[i - 1] - 1) * 100 : null);
+  let v1;
+  if (ci) {
+    // 지수 방식: 하위 지역 변화율을 거래량으로 가중 평균한 값이 곧 상승 속도
+    v1 = ci.rate.map(r => r == null ? null : r * 100);
+  } else {
+    // 0차: 3개월 이동평균 (3개월이 다 찬 달부터)
+    const ma = done.map((_, i) => i < 2 ? null : pooled(done.slice(i - 2, i + 1), f));
+    // 1차: 이동평균의 전월 대비 변화율(%) = 상승 속도
+    v1 = ma.map((v, i) => (i > 0 && v != null && ma[i - 1]) ? (v / ma[i - 1] - 1) * 100 : null);
+  }
   // 2차: 상승 속도의 전월 대비 차이(%p) = 가속도
   const raw2 = v1.map((v, i) => (i > 0 && v != null && v1[i - 1] != null) ? v - v1[i - 1] : null);
   // 가속도는 미분을 한 번 더 해서 잡음이 크므로 다시 3개월 평균으로 거른다
@@ -388,7 +443,7 @@ function dynamics(series) {
   const n3 = done.slice(-3).reduce((a, r) => a + (r.n || 0), 0);
   const last = v2.length - 1;
   // s1·s2: 월별 시계열(그래프용), v1·v2: 가장 최근 값(국면 판단용)
-  const out = { months: done.map(r => r.month), s1: v1, s2: v2, n3, v1: v1[last], v2: v2[last] };
+  const out = { months: done.map(r => r.month), s1: v1, s2: v2, n3, v1: v1[last], v2: v2[last], index: !!ci };
   out.ok = n3 >= RELIABLE && out.v1 != null && out.v2 != null;
   if (!out.ok) out.reason = n3 < RELIABLE ? `표본 적음 (3개월 ${n3}건 < ${RELIABLE}건)` : "기간이 짧아 계산 불가";
   return out;
@@ -413,14 +468,16 @@ function fmtSigned(v, unit) { return v == null ? "-" : `${v > 0 ? "+" : ""}${v.t
 
 /* ───────── 화면: 속도·가속도 그래프 ───────── */
 function drawSpeedChart(node, series) {
-  const d = dynamics(series);
+  const d = summarize(series, node).dyn;
   document.getElementById("speedTitle").textContent = `${node.name} ${TYPES[state.type]}${bandText()} ${DEALS[state.deal]} 상승 속도와 가속도`;
   const p = PHASES[phaseOf(d)];
   document.getElementById("phaseLine").innerHTML = p
     ? `<span class="phase-badge">${p.icon} ${p.text}</span> <span class="note">${p.desc}</span>`
     : `<span class="phase-badge warn">판단 보류</span> <span class="note">${d.reason || ""}</span>`;
   document.getElementById("speedNote").innerHTML =
-    `막대(상승 속도): 3개월 이동평균 ${mainLabel()}의 전월 대비 변화율. 0보다 위면 오르는 중, 아래면 내리는 중.<br>` +
+    (d.index
+      ? `막대(상승 속도): ${node.childLabel.replace("별", "")}마다 3개월 이동평균 ${mainLabel()}의 전월 대비 변화율을 구한 뒤, 거래 건수로 가중 평균한 값(지수 방식). 어느 지역에서 거래가 많았느냐에 따라 값이 출렁이는 착시를 줄입니다. 0보다 위면 오르는 중, 아래면 내리는 중.<br>`
+      : `막대(상승 속도): 3개월 이동평균 ${mainLabel()}의 전월 대비 변화율. 0보다 위면 오르는 중, 아래면 내리는 중.<br>`) +
     `선(가속도): 상승 속도의 전월 대비 차이(3개월 평균). 0보다 위면 속도가 붙는 중, 아래면 속도가 줄어드는 중.<br>` +
     `신고 기한이 끝나지 않은 최근 달은 뺐습니다.` +
     (d.ok ? "" : ` <span class="warn">거래가 적어 들쭉날쭉할 수 있으니 참고만 하세요.</span>`);
@@ -578,7 +635,7 @@ async function render() {
     document.getElementById("chartTitle").textContent = `${node.name} ${TYPES[state.type]}${bandText()} ${DEALS[state.deal]}`;
     document.getElementById("chartNote").textContent = "";
   } else {
-    drawCards(series);
+    drawCards(node, series);
     drawChart(node, series);
     document.getElementById("speedBox").style.display = "";
     drawSpeedChart(node, series);
