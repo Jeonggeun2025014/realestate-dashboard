@@ -35,7 +35,11 @@
   .hint a{color:var(--blue);cursor:pointer;text-decoration:underline}
 
   /* 숫자 카드 */
-  .cards{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:14px 0}
+  .cards{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:14px 0}
+  .card.phase .v{font-size:17px}
+  .phase-badge{display:inline-block;font-size:13px;font-weight:600;padding:4px 10px;border-radius:999px;background:#f3f4f6;margin-bottom:8px}
+  .chart-wrap.small{height:220px}
+  .warn{color:#b45309}
   .card{background:var(--bg);border-radius:10px;padding:12px 14px}
   .card .t{font-size:12px;color:var(--sub)}
   .card .v{font-size:20px;font-weight:700;margin-top:4px}
@@ -64,6 +68,8 @@
 
   @media (max-width:640px){
     .cards{grid-template-columns:repeat(2,1fr)}
+    .card.phase{grid-column:1/-1}
+    .chart-wrap.small{height:200px}
     .card .v{font-size:17px}
     .chart-wrap{height:240px}
     .pick select{flex:1;min-width:0}
@@ -104,6 +110,14 @@
     <p class="note" id="chartNote"></p>
   </div>
 
+  <!-- 상승 속도(1차 변화)와 가속도(2차 변화) -->
+  <div class="box" id="speedBox">
+    <h2 id="speedTitle">상승 속도와 가속도</h2>
+    <div id="phaseLine"></div>
+    <div class="chart-wrap small"><canvas id="speedChart"></canvas></div>
+    <p class="note" id="speedNote"></p>
+  </div>
+
   <!-- 하위 지역 비교 (서울 → 구별, 구 → 동별) -->
   <div class="box" id="compareBox">
     <h2 id="compareTitle">구별 비교</h2>
@@ -123,6 +137,7 @@
     · <b>3.3㎡당 가격</b>은 전용면적 기준입니다. 넓이가 다른 집을 비교할 때 유용합니다.<br>
     · 변화율은 <b>최근 3개월 vs 직전 3개월</b>, <b>최근 3개월 vs 1년 전 같은 3개월</b>을 비교합니다. 월별 숫자보다 덜 흔들립니다.<br>
     · <b>평형</b>은 전용면적 기준입니다: 소형 40㎡ 이하, 59㎡형 40~60㎡(24평형 안팎), 84㎡형 60~85㎡(33평형 안팎), 대형 85㎡ 초과. 넓이가 다른 집을 섞으면 가격 흐름이 흐려지므로 같은 평형끼리 비교하는 것을 권합니다.<br>
+    · <b>상승 속도·가속도</b>: 잡음을 줄이려고 3개월 이동평균을 먼저 구한 뒤, 그 전월 대비 변화율(속도)과 속도의 변화(가속도, 다시 3개월 평균)를 계산합니다. 둘의 부호로 국면(상승 가속·상승 둔화·하락 가속·하락 둔화)을 표시하며, 3개월 거래가 30건 미만이면 판단을 보류합니다. 국면은 흐름을 읽는 참고 지표일 뿐 앞날을 예측하지 않습니다.<br>
     · 동은 법정동 기준이며, 문래동1가~6가처럼 나뉜 동은 하나로 합쳤습니다.<br><br>
     <b>주의</b><br>
     · 실거래는 <b>계약 후 30일 안에</b> 신고되므로, 최근 1~2개월은 거래가 아직 덜 잡혀 있습니다(그래프에서 옅게 표시). 시간이 지나며 숫자가 바뀝니다.<br>
@@ -150,11 +165,12 @@ const TYPE_BAND = { apt: "l", offi: "s", rh: "m" };
 const DEFAULT = { gu: "all", dong: "all", type: "apt", deal: "trade", band: "l" };
 const STORE_KEY = "numeco-seoul-dash-v1";
 const FEW = 5;                         // 3개월 거래가 이보다 적으면 '표본 적음'
+const RELIABLE = 30;                   // 속도·가속도는 3개월 거래가 이 이상일 때만 믿을 만함
 
 let INDEX = null, SEOUL = null;        // index.json, seoul.json
 const GU_CACHE = {};                   // 구 코드 → 구 파일 내용
 let state = { ...DEFAULT };
-let chart = null;
+let chart = null, speedChart = null;
 
 /* ───────── 숫자 표시 도우미 ───────── */
 function won(v) {                      // 만원 → "9억 2,500만"
@@ -278,6 +294,7 @@ function summarize(series) {
     nPrev: prev3.reduce((a, r) => a + (r.n || 0), 0),
     price: pooled(last3, priceField()),
     range: last3.length ? `${last3[0].month} ~ ${last3[last3.length - 1].month}` : "",
+    dyn: dynamics(series),               // 속도·가속도·국면
   };
 }
 function fmtMain(v) { return state.deal === "wolse" ? (v == null ? "-" : Math.round(v) + "만원") : won(v); }
@@ -347,7 +364,95 @@ function drawCards(series) {
     <div class="card"><div class="t">${mainLabel()}</div><div class="v">${fmtMain(s.cur)}</div><div class="s">최근 3개월 · ${s.range}</div></div>
     <div class="card"><div class="t">직전 3개월 대비</div><div class="v">${pct(s.prevPct)}</div><div class="s">${mainLabel().split(" ")[0]} 기준</div></div>
     <div class="card"><div class="t">1년 전 대비</div><div class="v">${pct(s.yoyPct)}</div><div class="s">같은 3개월 비교</div></div>
-    <div class="card"><div class="t">거래 건수 (3개월)</div><div class="v">${s.n3.toLocaleString()}건</div><div class="s">직전 3개월 ${s.nPrev.toLocaleString()}건 · ${priceLabel} ${won(s.price)}</div></div>`;
+    <div class="card"><div class="t">거래 건수 (3개월)</div><div class="v">${s.n3.toLocaleString()}건</div><div class="s">직전 3개월 ${s.nPrev.toLocaleString()}건 · ${priceLabel} ${won(s.price)}</div></div>
+    <div class="card phase"><div class="t">지금 국면</div><div class="v">${phaseText(s.dyn)}</div><div class="s">${s.dyn.ok ? `속도 ${fmtSigned(s.dyn.v1, "%")} · 가속도 ${fmtSigned(s.dyn.v2, "%p")}` : (s.dyn.reason || "")}</div></div>`;
+}
+
+/* ───────── 속도(1차 변화)·가속도(2차 변화) 계산 ───────── */
+// 월별 중위값은 잡음이 크므로 먼저 3개월 이동평균으로 거른 뒤 변화율을 구한다.
+// 신고가 끝나지 않은 최근 달은 빼야 '가짜 급락'이 생기지 않는다.
+function dynamics(series) {
+  const f = mainField();
+  const done = series.filter(r => r.month < INDEX.incomplete_from);
+  // 0차: 3개월 이동평균 (3개월이 다 찬 달부터)
+  const ma = done.map((_, i) => i < 2 ? null : pooled(done.slice(i - 2, i + 1), f));
+  // 1차: 이동평균의 전월 대비 변화율(%) = 상승 속도
+  const v1 = ma.map((v, i) => (i > 0 && v != null && ma[i - 1]) ? (v / ma[i - 1] - 1) * 100 : null);
+  // 2차: 상승 속도의 전월 대비 차이(%p) = 가속도
+  const raw2 = v1.map((v, i) => (i > 0 && v != null && v1[i - 1] != null) ? v - v1[i - 1] : null);
+  // 가속도는 미분을 한 번 더 해서 잡음이 크므로 다시 3개월 평균으로 거른다
+  const v2 = raw2.map((_, i) => {
+    const w = raw2.slice(Math.max(0, i - 2), i + 1).filter(x => x != null);
+    return w.length === 3 ? w.reduce((a, b) => a + b, 0) / 3 : null;
+  });
+  const n3 = done.slice(-3).reduce((a, r) => a + (r.n || 0), 0);
+  const last = v2.length - 1;
+  // s1·s2: 월별 시계열(그래프용), v1·v2: 가장 최근 값(국면 판단용)
+  const out = { months: done.map(r => r.month), s1: v1, s2: v2, n3, v1: v1[last], v2: v2[last] };
+  out.ok = n3 >= RELIABLE && out.v1 != null && out.v2 != null;
+  if (!out.ok) out.reason = n3 < RELIABLE ? `표본 적음 (3개월 ${n3}건 < ${RELIABLE}건)` : "기간이 짧아 계산 불가";
+  return out;
+}
+// 속도와 가속도의 부호로 국면 판단
+function phaseOf(d) {
+  if (!d.ok) return null;
+  if (d.v1 >= 0) return d.v2 >= 0 ? "upAcc" : "upDec";
+  return d.v2 <= 0 ? "downAcc" : "downDec";
+}
+const PHASES = {
+  upAcc:   { icon: "🔺", text: "상승 가속", desc: "오르고 있고, 오르는 속도도 빨라지는 중" },
+  upDec:   { icon: "⚠️", text: "상승 둔화", desc: "아직 오르지만 속도가 줄어드는 중 (고점 신호일 수 있음)" },
+  downAcc: { icon: "🔻", text: "하락 가속", desc: "내리고 있고, 내리는 속도도 빨라지는 중" },
+  downDec: { icon: "🔄", text: "하락 둔화", desc: "아직 내리지만 속도가 줄어드는 중 (바닥 신호일 수 있음)" },
+};
+function phaseText(d) {
+  const p = PHASES[phaseOf(d)];
+  return p ? `${p.icon} ${p.text}` : '<span class="warn" style="font-size:14px">판단 보류</span>';
+}
+function fmtSigned(v, unit) { return v == null ? "-" : `${v > 0 ? "+" : ""}${v.toFixed(2)}${unit}`; }
+
+/* ───────── 화면: 속도·가속도 그래프 ───────── */
+function drawSpeedChart(node, series) {
+  const d = dynamics(series);
+  document.getElementById("speedTitle").textContent = `${node.name} ${TYPES[state.type]}${bandText()} ${DEALS[state.deal]} 상승 속도와 가속도`;
+  const p = PHASES[phaseOf(d)];
+  document.getElementById("phaseLine").innerHTML = p
+    ? `<span class="phase-badge">${p.icon} ${p.text}</span> <span class="note">${p.desc}</span>`
+    : `<span class="phase-badge warn">판단 보류</span> <span class="note">${d.reason || ""}</span>`;
+  document.getElementById("speedNote").innerHTML =
+    `막대(상승 속도): 3개월 이동평균 ${mainLabel()}의 전월 대비 변화율. 0보다 위면 오르는 중, 아래면 내리는 중.<br>` +
+    `선(가속도): 상승 속도의 전월 대비 차이(3개월 평균). 0보다 위면 속도가 붙는 중, 아래면 속도가 줄어드는 중.<br>` +
+    `신고 기한이 끝나지 않은 최근 달은 뺐습니다.` +
+    (d.ok ? "" : ` <span class="warn">거래가 적어 들쭉날쭉할 수 있으니 참고만 하세요.</span>`);
+
+  // 표본이 적으면 색을 흐리게
+  const a = d.ok ? 0.85 : 0.3;
+  const labels = d.months.map(m => m.slice(2).replace("-", "."));
+  if (speedChart) speedChart.destroy();
+  speedChart = new Chart(document.getElementById("speedChart"), {
+    data: {
+      labels,
+      datasets: [
+        { type: "line", label: "가속도 (%p)", data: d.s2.map(v => v == null ? null : +v.toFixed(2)),
+          borderColor: `rgba(183,121,31,${d.ok ? 1 : 0.4})`, backgroundColor: "#b7791f", borderWidth: 2, pointRadius: 2, tension: .3, spanGaps: true, order: 1 },
+        { type: "bar", label: "상승 속도 (%/월)", data: d.s1.map(v => v == null ? null : +v.toFixed(2)), order: 2,
+          backgroundColor: d.s1.map(v => v == null ? "transparent" : v >= 0 ? `rgba(209,67,67,${a})` : `rgba(43,108,176,${a})`) },
+      ],
+    },
+    options: {
+      maintainAspectRatio: false,
+      interaction: { mode: "index", intersect: false },
+      plugins: {
+        legend: { position: "bottom", labels: { boxWidth: 12, font: { size: 12 } } },
+        tooltip: { callbacks: { label: c => ` ${c.dataset.label}: ${c.raw == null ? "-" : (c.raw > 0 ? "+" : "") + c.raw}` } },
+      },
+      scales: {
+        y: { ticks: { callback: v => v + "%" },
+             grid: { color: ctx => ctx.tick.value === 0 ? "#6b7280" : "#e5e7eb", lineWidth: ctx => ctx.tick.value === 0 ? 1.5 : 1 } },
+        x: { ticks: { maxRotation: 0, autoSkip: true, maxTicksLimit: 12 } },
+      },
+    },
+  });
 }
 
 /* ───────── 화면: 그래프 ───────── */
@@ -411,10 +516,11 @@ function drawCompare(node) {
   const el = document.getElementById("compare");
   if (!rows.length) { el.innerHTML = '<div class="empty">비교할 거래가 없습니다.</div>'; return; }
   el.innerHTML = `<table><thead><tr><th>#</th><th>${node.childLabel === "구별" ? "구" : "동"}</th>
-      <th class="num">${mainLabel()}</th><th class="num">직전 3개월 대비</th><th class="num">1년 전 대비</th><th class="num">거래(3개월)</th></tr></thead><tbody>` +
+      <th class="num">${mainLabel()}</th><th class="num">직전 3개월 대비</th><th class="num">1년 전 대비</th><th>국면</th><th class="num">거래(3개월)</th></tr></thead><tbody>` +
     rows.map((r, i) => `<tr class="click${r.n3 < FEW ? " few" : ""}" data-key="${esc(r.key)}">
       <td>${r.n3 >= FEW ? i + 1 : "-"}</td><td>${esc(r.name)}</td><td class="num">${fmtMain(r.cur)}</td>
       <td class="num">${pct(r.prevPct)}</td><td class="num">${pct(r.yoyPct)}</td>
+      <td style="white-space:nowrap">${PHASES[phaseOf(r.dyn)] ? PHASES[phaseOf(r.dyn)].icon + " " + PHASES[phaseOf(r.dyn)].text : "-"}</td>
       <td class="num">${r.n3.toLocaleString()}${r.n3 < FEW ? " (적음)" : ""}</td></tr>`).join("") + "</tbody></table>";
   el.querySelectorAll("tr.click").forEach(tr => tr.onclick = () => {
     const k = tr.dataset.key;
@@ -467,11 +573,15 @@ async function render() {
   if (!series.length) {
     document.getElementById("cards").innerHTML = '<div class="empty" style="grid-column:1/-1">이 조건에 해당하는 거래 자료가 없습니다.</div>';
     if (chart) { chart.destroy(); chart = null; }
+    if (speedChart) { speedChart.destroy(); speedChart = null; }
+    document.getElementById("speedBox").style.display = "none";
     document.getElementById("chartTitle").textContent = `${node.name} ${TYPES[state.type]}${bandText()} ${DEALS[state.deal]}`;
     document.getElementById("chartNote").textContent = "";
   } else {
     drawCards(series);
     drawChart(node, series);
+    document.getElementById("speedBox").style.display = "";
+    drawSpeedChart(node, series);
   }
   drawCompare(node);
   drawRecent(node);
